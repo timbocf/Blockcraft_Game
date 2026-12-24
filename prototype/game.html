@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Blockcraft — a tiny pixel-art survival sandbox</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#0b1020; font-family:ui-monospace,Menlo,Consolas,monospace; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  canvas { image-rendering:pixelated; image-rendering:crisp-edges; background:#0b1020; touch-action:none; width:100vw; height:100vh; object-fit:contain; }
+  #hud { position:fixed; top:8px; left:8px; color:#fff; text-shadow:1px 1px 0 #000; font-size:13px; line-height:1.5; pointer-events:none; z-index:5; }
+  #hud .bar { width:120px; height:10px; background:#0008; border:1px solid #fff6; border-radius:3px; overflow:hidden; margin-top:2px; }
+  #hud .bar > div { height:100%; background:#e5484d; width:100%; transition:width .15s; }
+  #palette { position:fixed; bottom:10px; left:50%; transform:translateX(-50%); display:flex; gap:6px; z-index:5; }
+  .slot { width:52px; height:52px; border-radius:8px; border:2px solid #ffffff55; background:#000a; color:#fff; display:flex; flex-direction:column; align-items:center; justify-content:center; font-size:10px; cursor:pointer; user-select:none; -webkit-user-select:none; }
+  .slot.sel { border-color:#ffd166; box-shadow:0 0 10px #ffd16688; }
+  .slot .n { font-size:9px; opacity:.85; }
+  #buildBtn { position:fixed; bottom:10px; right:10px; z-index:6; width:64px; height:64px; border-radius:12px; border:2px solid #ffffff55; background:#000a; color:#fff; font-size:22px; cursor:pointer; }
+  #buildBtn.on { border-color:#ffd166; box-shadow:0 0 12px #ffd16688; }
+  #msg { position:fixed; top:10px; left:50%; transform:translateX(-50%); color:#fff; background:#000a; padding:6px 14px; border-radius:8px; font-size:12px; z-index:5; pointer-events:none; }
+  #start { position:fixed; inset:0; background:#0b1020ee; color:#fff; display:flex; flex-direction:column; align-items:center; justify-content:center; z-index:10; text-align:center; padding:20px; }
+  #start h1 { font-size:34px; letter-spacing:2px; color:#ffd166; text-shadow:3px 3px 0 #000; margin-bottom:10px; }
+  #start p { max-width:420px; font-size:13px; line-height:1.6; opacity:.9; margin-bottom:18px; }
+  #start button { font-family:inherit; font-size:16px; padding:12px 28px; border-radius:10px; border:2px solid #ffd166; background:#ffd166; color:#1a1206; cursor:pointer; font-weight:bold; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="384" height="216"></canvas></div>
+<div id="hud">
+  <div id="res">🪵 0 &nbsp; 🪨 0 &nbsp; 🟫 0 &nbsp; 🏖️ 0</div>
+  <div class="bar"><div id="hp"></div></div>
+  <div id="clock">☀ Day 1</div>
+</div>
+<div id="msg"></div>
+<div id="palette"></div>
+<button id="buildBtn" title="Toggle build mode">⛏️</button>
+<div id="start">
+  <h1>BLOCKCRAFT</h1>
+  <p>An original pixel-art survival sandbox. Mine blocks, build, dodge slimes, survive the night. No microtransactions, no ads — just you and the world.</p>
+  <p style="font-size:11px;opacity:.7">Move: WASD / arrows &nbsp;·&nbsp; Jump: Space / W &nbsp;·&nbsp; Tap world: mine &nbsp;·&nbsp; Toggle 🧱: build</p>
+  <button id="startBtn">Start playing</button>
+</div>
+<script>
+"use strict";
+// ---------- constants ----------
+const BLOCK = 8;
+const VIEW_W = 384, VIEW_H = 216;
+const COLS = 160, ROWS = 64;
+const GRASS=1, DIRT=2, STONE=3, SAND=4, WOOD=5, LEAVES=6, WATER=7, BEDROCK=8;
+const SOLID = new Set([GRASS,DIRT,STONE,SAND,WOOD,LEAVES,BEDROCK]);
+const HARD = { [GRASS]:0.35, [DIRT]:0.45, [STONE]:1.1, [SAND]:0.3, [WOOD]:0.6, [LEAVES]:0.2 };
+const RES = { [WOOD]:'wood', [STONE]:'stone', [DIRT]:'dirt', [SAND]:'sand', [GRASS]:'dirt' };
+const BUILDABLE = [WOOD,STONE,DIRT,GRASS,SAND,LEAVES];
+const ICON = { [WOOD]:'🪵', [STONE]:'🪨', [DIRT]:'🟫', [GRASS]:'🟩', [SAND]:'🏖️', [LEAVES]:'🍃' };
+
+// ---------- seeded rng ----------
+let seed = (Math.random()*1e9)|0;
+function rnd(){ seed = (seed*1664525 + 1013904223) >>> 0; return seed/4294967296; }
+function hash2(x,y){ let h = (x*374761393 + y*668265263 + seed*974634) >>> 0; h = (h ^ (h>>13)) * 1274126177 >>> 0; return ((h ^ (h>>16)) >>> 0)/4294967296; }
+
+// ---------- world gen ----------
+const world = new Uint8Array(COLS*ROWS);
+function surfaceHeight(x){
+  const t = x/COLS;
+  let h = 0.62 + 0.13*Math.sin(t*Math.PI*2.2 + 1.3) + 0.07*Math.sin(t*Math.PI*5.7 + 0.4) + 0.04*Math.sin(t*Math.PI*11.3 + 2.1);
+  h += (hash2(x, 7)-0.5)*0.10;
+  return Math.max(0.30, Math.min(0.86, h));
+}
+function genWorld(){
+  for(let x=0;x<COLS;x++){
+    const surf = Math.floor(surfaceHeight(x)*ROWS);
+    for(let y=0;y<ROWS;y++){
+      let b = 0;
+      if(y===ROWS-1) b = BEDROCK;
+      else if(y>=surf){
+        const d = y-surf;
+        if(d===0){
+          b = (surf > ROWS*0.72) ? SAND : GRASS;
+        } else if(d<=3){
+          b = (surf > ROWS*0.72) ? SAND : DIRT;
+        } else {
+          b = (hash2(x,y) < 0.12) ? STONE : DIRT;
+        }
+      }
+      world[y*COLS+x] = b;
+    }
+    // water fill below sea level
+    const sea = Math.floor(ROWS*0.78);
+    for(let y=surf;y<sea;y++){ if(world[y*COLS+x]===0) world[y*COLS+x] = WATER; }
+  }
+  // trees
+  for(let x=4;x<COLS-4;x++){
+    const surf = Math.floor(surfaceHeight(x)*ROWS);
+    if(world[surf*COLS+x]===GRASS && hash2(x,99) < 0.16){
+      const h = 3 + Math.floor(hash2(x,100)*3);
+      for(let i=1;i<=h;i++){ const y=surf-i; if(y>0) world[y*COLS+x]=WOOD; }
+      const top = surf-h;
+      for(let dx=-2;dx<=2;dx++) for(let dy=-2;dy<=0;dy++){
+        const xx=x+dx, yy=top+dy;
+        if(xx<0||xx>=COLS||yy<0) continue;
+        if(Math.abs(dx)+Math.abs(dy) <= 2 && world[yy*COLS+xx]===0) world[yy*COLS+xx]=LEAVES;
+      }
+    }
+  }
+}
+
+// ---------- state ----------
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+let player, slimes, resources, dayTime, dayCount, cam, mining, buildMode, selectedBlock, msgTimer, iframes, lastDamage, started=false;
+function reset(){
+  genWorld();
+  const sx = Math.floor(COLS/2);
+  const surf = Math.floor(surfaceHeight(sx)*ROWS);
+  player = { x: sx*BLOCK+4, y: (surf-2)*BLOCK, vx:0, vy:0, w:8, h:14, hp:100, maxHp:100, facing:1, onGround:false };
+  slimes = [];
+  resources = { wood:0, stone:0, dirt:0, sand:0 };
+  dayTime = 0.25; dayCount = 1;
+  cam = { x:0, y:0 };
+  mining = null; buildMode = false; selectedBlock = WOOD; msgTimer = 0; iframes = 0; lastDamage = -99;
+}
+
+// ---------- input ----------
+const keys = {};
+addEventListener('keydown', e=>{
+  keys[e.code] = true;
+  if(['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+});
+addEventListener('keyup', e=>{ keys[e.code] = false; });
+let pointer = { x:0, y:0, down:false };
+function canvasPos(e){
+  const r = cv.getBoundingClientRect();
+  const cx = (e.touches ? e.touches[0].clientX : e.clientX);
+  const cy = (e.touches ? e.touches[0].clientY : e.clientY);
+  const scale = Math.min(r.width/VIEW_W, r.height/VIEW_H);
+  const drawnW = VIEW_W*scale, drawnH = VIEW_H*scale;
+  const drawnLeft = r.left + (r.width-drawnW)/2, drawnTop = r.top + (r.height-drawnH)/2;
+  return { x:(cx-drawnLeft)/drawnW*VIEW_W, y:(cy-drawnTop)/drawnH*VIEW_H };
+}
+function onTap(e){
+  e.preventDefault();
+  const p = canvasPos(e);
+  const wx = cam.x + p.x, wy = cam.y + p.y;
+  const tx = Math.floor(wx/BLOCK), ty = Math.floor(wy/BLOCK);
+  if(tx<0||tx>=COLS||ty<0||ty>=ROWS) return;
+  const dx = (tx*BLOCK+4) - (player.x+player.w/2), dy = (ty*BLOCK+4) - (player.y+player.h/2);
+  if(Math.hypot(dx,dy) > 5.5*BLOCK){ flashMsg('Too far!'); return; }
+  if(buildMode){
+    const b = selectedBlock;
+    const resKey = RES[b] || (b===LEAVES?null:null);
+    const need = b===LEAVES ? null : RES[b];
+    if(b===LEAVES){ flashMsg('Leaves are free'); }
+    if(world[ty*COLS+tx]!==0){ flashMsg('Block occupied'); return; }
+    if(b!==LEAVES && resources[need] <= 0){ flashMsg('Not enough '+need); return; }
+    if(b!==LEAVES) resources[need]--;
+    world[ty*COLS+tx] = b;
+    buildPalette();
+    beep(520, 0.05, 'square', 0.05);
+  } else {
+    const b = world[ty*COLS+tx];
+    if(b===0) return;
+    if(b===BEDROCK){ flashMsg('Bedrock is unbreakable'); return; }
+    if(b===WATER){ flashMsg('Can\'t mine water'); return; }
+    mining = { tx, ty, t:0, need:HARD[b]||0.5 };
+  }
+}
+cv.addEventListener('pointerdown', onTap);
+cv.addEventListener('touchstart', onTap, {passive:false});
+
+// ---------- audio ----------
+let AC = null;
+function beep(freq, dur, type, vol){
+  try{
+    if(!AC) AC = new (window.AudioContext||window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type||'square'; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol||0.06, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime+dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime+dur);
+  }catch(e){}
+}
+
+// ---------- HUD ----------
+const resEl = document.getElementById('res');
+const hpEl = document.getElementById('hp');
+const clockEl = document.getElementById('clock');
+const msgEl = document.getElementById('msg');
+const paletteEl = document.getElementById('palette');
+const buildBtn = document.getElementById('buildBtn');
+function flashMsg(t){ msgEl.textContent = t; msgTimer = 1.6; }
+function buildPalette(){
+  paletteEl.innerHTML = '';
+  BUILDABLE.forEach(b=>{
+    const d = document.createElement('div');
+    d.className = 'slot' + (b===selectedBlock?' sel':'');
+    d.innerHTML = `<span style="font-size:20px">${ICON[b]}</span><span class="n">${b===LEAVES?'free':resources[RES[b]]||0}</span>`;
+    d.addEventListener('pointerdown', e=>{ e.preventDefault(); selectedBlock = b; buildPalette(); });
+    paletteEl.appendChild(d);
+  });
+}
+buildBtn.addEventListener('pointerdown', e=>{
+  e.preventDefault();
+  buildMode = !buildMode;
+  buildBtn.classList.toggle('on', buildMode);
+  buildBtn.textContent = buildMode ? '🧱' : '⛏️';
+});
+
+// ---------- physics ----------
+function solidAt(tx,ty){
+  if(tx<0||tx>=COLS||ty<0||ty>=ROWS) return true;
+  return SOLID.has(world[ty*COLS+tx]);
+}
+function moveEntity(e, dt){
+  // horizontal
+  e.x += e.vx*dt;
+  const top = Math.floor(e.y/BLOCK), bottom = Math.floor((e.y+e.h-0.01)/BLOCK);
+  if(e.vx > 0){
+    const tx = Math.floor((e.x+e.w)/BLOCK);
+    for(let ty=top;ty<=bottom;ty++) if(solidAt(tx,ty)){ e.x = tx*BLOCK - e.w - 0.01; e.vx = 0; break; }
+  } else if(e.vx < 0){
+    const tx = Math.floor(e.x/BLOCK);
+    for(let ty=top;ty<=bottom;ty++) if(solidAt(tx,ty)){ e.x = (tx+1)*BLOCK + 0.01; e.vx = 0; break; }
+  }
+  // vertical
+  e.y += e.vy*dt;
+  e.onGround = false;
+  const left = Math.floor(e.x/BLOCK), right = Math.floor((e.x+e.w-0.01)/BLOCK);
+  if(e.vy > 0){
+    const ty = Math.floor((e.y+e.h)/BLOCK);
+    for(let tx=left;tx<=right;tx++) if(solidAt(tx,ty)){ e.y = ty*BLOCK - e.h - 0.01; e.vy = 0; e.onGround = true; break; }
+  } else if(e.vy < 0){
+    const ty = Math.floor(e.y/BLOCK);
+    for(let tx=left;tx<=right;tx++) if(solidAt(tx,ty)){ e.y = (ty+1)*BLOCK + 0.01; e.vy = 0; break; }
+  }
+}
+
+// ---------- slimes ----------
+function spawnSlime(){
+  const side = Math.random()<0.5 ? -1 : 1;
+  const x = side<0 ? 2 : COLS-3;
+  const surf = Math.floor(surfaceHeight(x)*ROWS);
+  slimes.push({ x:x*BLOCK+4, y:(surf-1)*BLOCK, vx:0, vy:0, w:10, h:7, hp:1, t:0, onGround:false });
+}
+function updateSlimes(dt){
+  const night = dayTime > 0.62 || dayTime < 0.08;
+  if(night && slimes.length < 4 && Math.random() < dt*0.25) spawnSlime();
+  for(const s of slimes){
+    s.t += dt;
+    const dx = (player.x+player.w/2) - (s.x+s.w/2);
+    const dy = (player.y+player.h/2) - (s.y+s.h/2);
+    const dist = Math.hypot(dx,dy);
+    if(dist < 90){ s.vx = Math.sign(dx)*38; } else { s.vx = Math.sign(dx)*14; }
+    s.vy += 1500*dt;
+    moveEntity(s, dt);
+    // touch damage
+    if(iframes<=0 && Math.abs(dx) < 12 && Math.abs(dy) < 14){
+      player.hp -= 14; iframes = 1.1; lastDamage = dayTime;
+      player.vx = Math.sign(dx)*-160; player.vy = -260;
+      beep(180, 0.15, 'sawtooth', 0.08);
+      if(player.hp <= 0){
+        flashMsg('You fell! Respawning...');
+        const sx = Math.floor(COLS/2);
+        const surf = Math.floor(surfaceHeight(sx)*ROWS);
+        player.x = sx*BLOCK+4; player.y = (surf-2)*BLOCK; player.vx = 0; player.vy = 0;
+        player.hp = player.maxHp; slimes = [];
+      }
+    }
+  }
+}
+
+// ---------- update ----------
+function update(dt){
+  if(!started) return;
+  // day cycle
+  dayTime += dt/120;
+  if(dayTime >= 1){ dayTime -= 1; dayCount++; }
+  // player input
+  const left = keys['KeyA']||keys['ArrowLeft'], right = keys['KeyD']||keys['ArrowRight'];
+  const jump = keys['Space']||keys['KeyW']||keys['ArrowUp'];
+  const speed = 95;
+  if(left && !right){ player.vx = -speed; player.facing = -1; }
+  else if(right && !left){ player.vx = speed; player.facing = 1; }
+  else player.vx *= 0.8;
+  player.vy += 1500*dt;
+  if(jump && player.onGround){ player.vy = -520; player.onGround = false; beep(300,0.06,'square',0.04); }
+  moveEntity(player, dt);
+  // water slow
+  const pTx = Math.floor((player.x+player.w/2)/BLOCK), pTy = Math.floor((player.y+player.h/2)/BLOCK);
+  if(world[pTy*COLS+pTx]===WATER){ player.vy *= 0.92; player.vx *= 0.9; }
+  // regen
+  if(dayTime - lastDamage > 0.05 && player.hp < player.maxHp) player.hp = Math.min(player.maxHp, player.hp + 7*dt);
+  iframes = Math.max(0, iframes - dt);
+  // mining
+  if(mining){
+    const b = world[mining.ty*COLS+mining.tx];
+    if(b===0 || b===BEDROCK || b===WATER){ mining = null; }
+    else {
+      mining.t += dt;
+      if(mining.t >= mining.need){
+        world[mining.ty*COLS+mining.tx] = 0;
+        const res = RES[b];
+        if(res) resources[res]++;
+        if(b===WOOD) resources.wood++;
+        beep(220, 0.08, 'triangle', 0.06);
+        mining = null;
+        buildPalette();
+      }
+    }
+  }
+  updateSlimes(dt);
+  // camera
+  cam.x = Math.max(0, Math.min(COLS*BLOCK - VIEW_W, player.x + player.w/2 - VIEW_W/2));
+  cam.y = Math.max(0, Math.min(ROWS*BLOCK - VIEW_H, player.y + player.h/2 - VIEW_H/2));
+  // msg
+  if(msgTimer > 0){ msgTimer -= dt; if(msgTimer <= 0) msgEl.textContent = ''; }
+  // HUD
+  resEl.innerHTML = `🪵 ${resources.wood} &nbsp; 🪨 ${resources.stone} &nbsp; 🟫 ${resources.dirt} &nbsp; 🏖️ ${resources.sand}`;
+  hpEl.style.width = (player.hp/player.maxHp*100)+'%';
+  const night = dayTime > 0.62 || dayTime < 0.08;
+  clockEl.textContent = (night ? '🌙 Night ' : '☀ Day ') + dayCount;
+}
+
+// ---------- drawing ----------
+function drawBlock(b, px, py, tx, ty){
+  const v = hash2(tx,ty);
+  switch(b){
+    case GRASS:
+      ctx.fillStyle = '#5a3d2b'; ctx.fillRect(px,py,BLOCK,BLOCK);
+      ctx.fillStyle = '#3f7a3a'; ctx.fillRect(px,py,BLOCK,3);
+      ctx.fillStyle = '#4c8a44'; ctx.fillRect(px+(v<0.5?1:4),py,2,2);
+      break;
+    case DIRT:
+      ctx.fillStyle = '#6b4a33'; ctx.fillRect(px,py,BLOCK,BLOCK);
+      ctx.fillStyle = '#5a3d2b'; ctx.fillRect(px+(v<0.5?2:5),py+(v<0.5?4:2),2,2);
+      break;
+    case STONE:
+      ctx.fillStyle = '#6e6e78'; ctx.fillRect(px,py,BLOCK,BLOCK);
+      ctx.fillStyle = '#5a5a64'; ctx.fillRect(px+(v<0.5?1:4),py+(v<0.5?2:5),3,2);
+      ctx.fillStyle = '#82828c'; ctx.fillRect(px+(v<0.5?5:1),py+(v<0.5?5:1),2,2);
+      break;
+    case SAND:
+      ctx.fillStyle = '#d9c07a'; ctx.fillRect(px,py,BLOCK,BLOCK);
+      ctx.fillStyle = '#c9b06a'; ctx.fillRect(px+(v<0.5?2:5),py+(v<0.5?3:6),2,1);
+      break;
+    case WOOD:
+      ctx.fillStyle = '#7a4a26'; ctx.fillRect(px,py,BLOCK,BLOCK);
+      ctx.fillStyle = '#5e3719'; ctx.fillRect(px+1,py,2,BLOCK); ctx.fillRect(px+5,py,2,BLOCK);
+      break;
+    case LEAVES:
+      ctx.fillStyle = '#2f6b2f'; ctx.fillRect(px,py,BLOCK,BLOCK);
+      ctx.fillStyle = '#3f8a3f'; ctx.fillRect(px+(v<0.5?1:4),py+(v<0.5?1:4),3,3);
+      break;
+    case WATER:
+      ctx.fillStyle = '#2b6cb0'; ctx.fillRect(px,py,BLOCK,BLOCK);
+      ctx.fillStyle = '#3b82d0'; ctx.fillRect(px,py+(v<0.5?1:4),BLOCK,2);
+      break;
+    case BEDROCK:
+      ctx.fillStyle = '#2a2a30'; ctx.fillRect(px,py,BLOCK,BLOCK);
+      ctx.fillStyle = '#1c1c22'; ctx.fillRect(px+(v<0.5?1:4),py+(v<0.5?1:4),3,3);
+      break;
+  }
+}
+function drawSky(){
+  const t = dayTime;
+  // gradient stops by time
+  let top, bot;
+  if(t < 0.08){ top = '#0b1020'; bot = '#1a2340'; }
+  else if(t < 0.25){ top = '#3a5a8a'; bot = '#e8a06a'; }
+  else if(t < 0.55){ top = '#4a90d9'; bot = '#a8d8f0'; }
+  else if(t < 0.62){ top = '#3a5a8a'; bot = '#e8a06a'; }
+  else { top = '#0b1020'; bot = '#1a2340'; }
+  const g = ctx.createLinearGradient(0,0,0,VIEW_H);
+  g.addColorStop(0, top); g.addColorStop(1, bot);
+  ctx.fillStyle = g; ctx.fillRect(0,0,VIEW_W,VIEW_H);
+  // stars
+  if(t > 0.62 || t < 0.08){
+    ctx.fillStyle = '#fff';
+    for(let i=0;i<40;i++){
+      const sx = hash2(i,1)*VIEW_W, sy = hash2(i,2)*VIEW_H*0.6;
+      const tw = Math.sin(performance.now()/300 + i) > 0 ? 1 : 0;
+      if(tw) ctx.fillRect(sx, sy, 1, 1);
+    }
+  }
+  // sun / moon
+  const sunT = (t - 0.08) / 0.54; // 0..1 across day
+  if(t >= 0.08 && t < 0.62){
+    const sx = 20 + sunT*(VIEW_W-40), sy = 30 + Math.sin(sunT*Math.PI)*-18 + 18;
+    ctx.fillStyle = '#ffd166'; ctx.fillRect(sx-5, sy-5, 10, 10);
+    ctx.fillStyle = '#ffe9a8'; ctx.fillRect(sx-3, sy-3, 6, 6);
+  } else {
+    const mt = (t - 0.62) / 0.46;
+    const mx = 20 + mt*(VIEW_W-40), my = 30 + Math.sin(mt*Math.PI)*-18 + 18;
+    ctx.fillStyle = '#e8e8f0'; ctx.fillRect(mx-4, my-4, 8, 8);
+    ctx.fillStyle = '#c8c8d8'; ctx.fillRect(mx-1, my-1, 3, 3);
+  }
+  // clouds
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  for(let i=0;i<5;i++){
+    const cx = ((hash2(i,5)*COLS*BLOCK + performance.now()/4000*(i%2?1:-1)) % (COLS*BLOCK+80)) - 40;
+    const cy = 14 + hash2(i,6)*40;
+    const sx = cx - cam.x*0.3;
+    if(sx < -60 || sx > VIEW_W+60) continue;
+    ctx.fillRect(sx, cy, 22, 6); ctx.fillRect(sx+4, cy-4, 12, 4);
+  }
+}
+function drawPlayer(){
+  const px = Math.round(player.x - cam.x), py = Math.round(player.y - cam.y);
+  const blink = iframes > 0 && Math.floor(performance.now()/80)%2 === 0;
+  if(blink) return;
+  // body
+  ctx.fillStyle = '#e8b06a'; ctx.fillRect(px+1, py+1, 6, 5); // head
+  ctx.fillStyle = '#2a2a30'; ctx.fillRect(px+(player.facing>0?4:1), py+3, 2, 2); // eye
+  ctx.fillStyle = '#3a6ea5'; ctx.fillRect(px, py+6, 8, 5); // torso
+  ctx.fillStyle = '#2a4a6a'; ctx.fillRect(px, py+11, 8, 3); // legs
+  // arms
+  ctx.fillStyle = '#e8b06a'; ctx.fillRect(px-1, py+7, 2, 4); ctx.fillRect(px+7, py+7, 2, 4);
+}
+function drawSlime(s){
+  const px = Math.round(s.x - cam.x), py = Math.round(s.y - cam.y);
+  const squish = Math.sin(s.t*6)*1.5;
+  ctx.fillStyle = '#4ade80';
+  ctx.fillRect(px, py+2+squish, s.w, s.h-2-squish);
+  ctx.fillStyle = '#22c55e';
+  ctx.fillRect(px+1, py+2+squish, s.w-2, 2);
+  ctx.fillStyle = '#0b1020';
+  ctx.fillRect(px+2, py+3+squish, 2, 2); ctx.fillRect(px+s.w-4, py+3+squish, 2, 2);
+}
+function draw(){
+  drawSky();
+  // world
+  const x0 = Math.floor(cam.x/BLOCK), x1 = Math.ceil((cam.x+VIEW_W)/BLOCK);
+  const y0 = Math.floor(cam.y/BLOCK), y1 = Math.ceil((cam.y+VIEW_H)/BLOCK);
+  for(let ty=y0;ty<=y1;ty++){
+    for(let tx=x0;tx<=x1;tx++){
+      const b = world[ty*COLS+tx];
+      if(!b) continue;
+      drawBlock(b, Math.round(tx*BLOCK-cam.x), Math.round(ty*BLOCK-cam.y), tx, ty);
+    }
+  }
+  // mining progress
+  if(mining){
+    const px = Math.round(mining.tx*BLOCK-cam.x), py = Math.round(mining.ty*BLOCK-cam.y);
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(px,py,BLOCK,BLOCK);
+    ctx.fillStyle = '#ffd166'; ctx.fillRect(px, py+BLOCK-2, BLOCK*(mining.t/mining.need), 2);
+  }
+  for(const s of slimes) drawSlime(s);
+  drawPlayer();
+  // night overlay
+  const t = dayTime;
+  let dark = 0;
+  if(t > 0.62) dark = Math.min(0.55, (t-0.62)/0.1*0.55);
+  else if(t < 0.08) dark = Math.min(0.55, (0.08-t)/0.08*0.55);
+  else if(t > 0.55) dark = (t-0.55)/0.07*0.55;
+  else if(t < 0.15) dark = (0.15-t)/0.07*0.55;
+  if(dark > 0){ ctx.fillStyle = `rgba(10,14,40,${dark})`; ctx.fillRect(0,0,VIEW_W,VIEW_H); }
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now-last)/1000); last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ---------- start ----------
+document.getElementById('startBtn').addEventListener('click', ()=>{
+  document.getElementById('start').style.display = 'none';
+  started = true;
+  try{ AC = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){}
+});
+reset();
+buildPalette();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
